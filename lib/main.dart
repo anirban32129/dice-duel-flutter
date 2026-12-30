@@ -117,6 +117,32 @@ class DiceDuelHome extends StatefulWidget {
   State<DiceDuelHome> createState() => _DiceDuelHomeState();
 }
 
+const List<Map<String, String>> kDiceColors = [
+  {'name': 'Red', 'hex': '#FF0000'},
+  {'name': 'Orange', 'hex': '#FF7F00'},
+  {'name': 'Yellow', 'hex': '#FFFF00'},
+  {'name': 'Green', 'hex': '#00FF00'},
+  {'name': 'Blue', 'hex': '#0000FF'},
+  {'name': 'Indigo', 'hex': '#4B0082'},
+  {'name': 'Violet', 'hex': '#9400D3'},
+  {'name': 'Pink', 'hex': '#FF1493'},
+  {'name': 'Cyan', 'hex': '#00FFFF'},
+  {'name': 'White', 'hex': '#FFFFFF'},
+  {'name': 'Brown', 'hex': '#8B4513'},
+  {'name': 'Grey', 'hex': '#808080'},
+];
+
+const String kSaveKey = 'diceDuelSave';
+const String kMuteKey = 'diceDuelMute';
+
+int calcMaxOutcomes(int n) => n <= 2 ? 1 : max(1, (n / 2).ceil() - 1);
+
+String calcWinChance(int n, int faces) {
+  final l = calcMaxOutcomes(max(1, n));
+  final avg = l > 1 ? 0.6 + 0.4 * (l + 1) / 2.0 : 1.0;
+  return '${(100.0 * avg / max(1, faces)).toStringAsFixed(2)}%';
+}
+
 class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver {
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _codeCtrl = TextEditingController();
@@ -129,15 +155,30 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
   Timer? _rollAnimTimer;
   Timer? _durationTimer;
 
+  // Offline engine timers
+  final List<Timer> _offlineTimers = [];
+  Timer? _offlineTurnTimer;
+  Timer? _offlineDrawTimer;
+
   bool _manualLeave = false;
   bool _wsConnected = false;
-  bool _createTab = true;
-  final bool _showNamesInMatch = false;
+  String _homeTab = 'create'; // create | join | bot | local
+  bool _showNamesInMatch = true;
+  bool _muted = false;
+  bool _endSheetShown = false;
+  String? _lastEndKey;
 
   String _homeType = 'num';
   int _homeFaces = 6;
   int _homeEntry = 50;
   int _homeRounds = 5;
+  int _homeTurnTime = 10;
+  int _botCount = 1;
+  String _botLevel = 'smart';
+  final List<String> _localNames = ['Player 1', 'Player 2'];
+
+  Map<String, dynamic>? _offlineMatch; // non-null while playing vs Bot or Same Device
+  Map<String, dynamic>? _savedOfflineSummary;
 
   String? _roomCode;
   String? _playerToken;
@@ -191,6 +232,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     _reconnectTimer?.cancel();
     _rollAnimTimer?.cancel();
     _durationTimer?.cancel();
+    _cancelOfflineTimers();
     _wsSub?.cancel();
     _channel?.sink.close();
     _nameCtrl.dispose();
@@ -201,7 +243,11 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !_manualLeave && _roomCode != null && !_wsConnected) {
+    if (state == AppLifecycleState.resumed &&
+        _offlineMatch == null &&
+        !_manualLeave &&
+        _roomCode != null &&
+        !_wsConnected) {
       _connectWs();
     }
   }
@@ -211,6 +257,15 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     final savedName = prefs.getString('dd_name') ?? '';
     final savedSkin = prefs.getString('dd_skin') ?? 'classic';
     final savedTheme = prefs.getString('dd_theme') ?? 'midnight';
+    final savedMute = prefs.getBool(kMuteKey) ?? false;
+    Map<String, dynamic>? savedOffline;
+    final rawSave = prefs.getString(kSaveKey);
+    if (rawSave != null && rawSave.isNotEmpty) {
+      try {
+        savedOffline = jsonDecode(rawSave) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+
     String buyerId = prefs.getString('dd_buyer_id') ?? '';
     if (buyerId.isEmpty) {
       final rand = Random.secure();
@@ -224,11 +279,25 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
       _nameCtrl.text = savedName;
       _equippedSkin = savedSkin;
       _equippedTheme = savedTheme;
+      _muted = savedMute;
+      _savedOfflineSummary = savedOffline;
       _buyerId = buyerId;
     });
 
     await _loadShopCatalog();
     _connectWs();
+  }
+
+  void _sfxClick() {
+    if (_muted) return;
+    SystemSound.play(SystemSoundType.click);
+  }
+
+  Future<void> _toggleMute() async {
+    setState(() => _muted = !_muted);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(kMuteKey, _muted);
+    _showToast(_muted ? 'Sound muted' : 'Sound unmuted');
   }
 
   Future<void> _saveName() async {
@@ -334,6 +403,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
   }
 
   void _handleMessage(dynamic raw) {
+    if (_offlineMatch != null) return;
     Map<String, dynamic> msg;
     try {
       msg = jsonDecode(raw.toString()) as Map<String, dynamic>;
@@ -359,6 +429,8 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
         _lastChatCount = 0;
         _unreadChat = 0;
         _isRollingVisual = false;
+        _lastEndKey = null;
+        _endSheetShown = false;
       });
     } else if (type == 'error') {
       final m = msg['message']?.toString() ?? 'Connection error';
@@ -381,7 +453,12 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
         _rollAnimTimer?.cancel();
         _isRollingVisual = false;
       }
+      if (phase == 'lobby') {
+        _lastEndKey = null;
+        _endSheetShown = false;
+      }
       setState(() => _gameState = nextState);
+      _maybeShowEndSummary(nextState);
     }
   }
 
@@ -431,6 +508,847 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     return '$h:$m:$s';
   }
 
+  // --- OFFLINE ENGINE (VS COMPUTER & SAME-DEVICE PASS & PLAY) ---
+  void _cancelOfflineTimers() {
+    for (final t in _offlineTimers) {
+      t.cancel();
+    }
+    _offlineTimers.clear();
+    _offlineTurnTimer?.cancel();
+    _offlineTurnTimer = null;
+    _offlineDrawTimer?.cancel();
+    _offlineDrawTimer = null;
+  }
+
+  void _offLater(VoidCallback fn, Duration d) {
+    _offlineTimers.add(Timer(d, fn));
+  }
+
+  List<Map<String, dynamic>> _buildPool(Map<String, dynamic> cfg) {
+    final faces = (cfg['faces'] as num).toInt();
+    final type = cfg['type'].toString();
+    final mixSplit = type == 'mix' ? min(kDiceColors.length, (faces - 1) ~/ 2) : 0;
+    final pool = <Map<String, dynamic>>[];
+    for (int n = 1; n <= faces; n++) {
+      String itemType = 'num';
+      if (type == 'col') {
+        itemType = 'col';
+      } else if (type == 'mix' && n > faces - mixSplit) {
+        itemType = 'col';
+      }
+      Map<String, String>? color;
+      if (itemType == 'col') {
+        final colIdx = type == 'mix' ? n - (faces - mixSplit) - 1 : n - 1;
+        color = kDiceColors[colIdx % kDiceColors.length];
+      }
+      pool.add({'val': n, 'type': itemType, 'color': color});
+    }
+    return pool;
+  }
+
+  Future<void> _saveOfflineMatch() async {
+    final o = _offlineMatch;
+    if (o == null || o['phase'] == 'ended') return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final started = o['matchStartedAt'] as int?;
+      final snapshot = {
+        'mode': o['mode'],
+        'botLevel': o['botLevel'],
+        'config': o['config'],
+        'players': o['players'],
+        'pool': o['pool'],
+        'bet': o['bet'],
+        'round': o['round'],
+        'history': o['history'],
+        'elapsedMs': started != null ? DateTime.now().millisecondsSinceEpoch - started : 0,
+      };
+      await prefs.setString(kSaveKey, jsonEncode(snapshot));
+      if (mounted) setState(() => _savedOfflineSummary = snapshot);
+    } catch (_) {}
+  }
+
+  Future<void> _clearOfflineSave() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(kSaveKey);
+      if (mounted) setState(() => _savedOfflineSummary = null);
+    } catch (_) {}
+  }
+
+  Map<String, dynamic> _buildOfflineSnapshot() {
+    final o = _offlineMatch!;
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    final cfg = o['config'] as Map<String, dynamic>;
+    final phase = o['phase'].toString();
+    final activeIdx = (o['activeIdx'] as num).toInt();
+    final showNames = phase == 'ended' || cfg['showNamesInMatch'] == true;
+    final activeCount = players.where((p) => p['forfeit'] != true).length;
+    final bet = (o['bet'] as num).toInt();
+    final historyRaw = (o['history'] as List).cast<Map<String, dynamic>>();
+
+    return {
+      'isOffline': true,
+      'offlineMode': o['mode'],
+      'code': o['mode'] == 'bot' ? 'VS-BOT' : 'LOCAL',
+      'phase': phase,
+      'config': cfg,
+      'isHost': true,
+      'youToken': activeIdx < players.length ? players[activeIdx]['token'] : 'local',
+      'pool': o['pool'],
+      'round': o['round'],
+      'bet': bet,
+      'pot': bet * activeCount,
+      'activeIdx': activeIdx,
+      'timer': o['timer'],
+      'turnSeconds': (cfg['turnTime'] as num?)?.toInt() ?? 10,
+      'matchStartedAt': o['matchStartedAt'],
+      'matchDurationSec': o['matchDurationSec'] ?? 0,
+      'matchResult': o['matchResult'],
+      'lastRoll': o['lastRoll'],
+      'tossData': o['tossData'],
+      'drawData': o['drawData'],
+      'vote': null,
+      'players': players.asMap().entries.map((e) {
+        final i = e.key;
+        final p = e.value;
+        final isBot = p['isBot'] == true;
+        return {
+          'idx': i,
+          'id': p['id'],
+          'name': 'ID #${(p['id'] as int) + 1}',
+          'displayName': showNames ? p['realName'] : 'ID #${(p['id'] as int) + 1}',
+          'realName': p['realName'],
+          'isBot': isBot,
+          'isYou': o['mode'] == 'bot'
+              ? !isBot
+              : (i == activeIdx && phase == 'picking' && p['forfeit'] != true),
+          'isHost': i == 0,
+          'connected': true,
+          'ready': true,
+          'bal': p['bal'],
+          'pick': p['pick'],
+          'forfeit': p['forfeit'] == true,
+          'usedPicks': List<int>.from((p['usedPicks'] as List?) ?? []),
+          'diceSkin': isBot ? 'classic' : _equippedSkin,
+          'isVip': !isBot && _hasItem('vip_host_pass'),
+        };
+      }).toList(),
+      'picks': Map<String, dynamic>.from(o['picks'] as Map),
+      'pickLimit': max(1, max(1, players.length) ~/ 2),
+      'history': historyRaw.map((h) {
+        final picksById = h['picksById'] as Map<String, dynamic>?;
+        String? summary;
+        if (picksById != null) {
+          summary = players
+              .where((p) => picksById.containsKey('ID #${(p['id'] as int) + 1}'))
+              .map((p) =>
+                  '${showNames ? p['realName'] : 'ID #${(p['id'] as int) + 1}'}: ${picksById['ID #${(p['id'] as int) + 1}']}')
+              .join(' · ');
+        }
+        return {...h, 'picksSummary': summary};
+      }).toList(),
+      'chat': o['chat'],
+    };
+  }
+
+  void _emitOffline() {
+    if (_offlineMatch == null || !mounted) return;
+    final snap = _buildOfflineSnapshot();
+    setState(() => _gameState = snap);
+    _maybeShowEndSummary(snap);
+  }
+
+  Future<void> _startBotMatch() async {
+    await _saveName();
+    final yourName = _nameCtrl.text.trim().isEmpty ? 'You' : _nameCtrl.text.trim();
+    final maxCol = _homeType == 'col' ? 12 : 20;
+    final faces = _homeFaces.clamp(2, maxCol);
+    final rounds = _homeType == 'elim' ? min(_homeRounds, faces) : _homeRounds;
+    final cfg = {
+      'type': _homeType,
+      'faces': faces,
+      'startStake': _homeEntry,
+      'rounds': rounds,
+      'turnTime': _homeTurnTime,
+      'showNamesInMatch': true,
+    };
+    const botNames = ['Alpha Bot', 'Nova AI', 'Turbo Bot', 'Zen AI', 'Rex Bot'];
+    final count = _botCount.clamp(1, min(5, faces - 1));
+    final players = <Map<String, dynamic>>[
+      {'id': 0, 'token': 'p0', 'realName': yourName, 'isBot': false, 'bal': 0, 'pick': null, 'forfeit': false, 'usedPicks': <int>[]},
+      for (int i = 0; i < count; i++)
+        {'id': i + 1, 'token': 'bot_${i + 1}', 'realName': botNames[i], 'isBot': true, 'bal': 0, 'pick': null, 'forfeit': false, 'usedPicks': <int>[]},
+    ];
+    _launchOfflineGame(mode: 'bot', botLevel: _botLevel, config: cfg, players: players);
+  }
+
+  void _startLocalMatch() {
+    final maxCol = _homeType == 'col' ? 12 : 20;
+    final faces = _homeFaces.clamp(2, maxCol);
+    final rounds = _homeType == 'elim' ? min(_homeRounds, faces) : _homeRounds;
+    final cfg = {
+      'type': _homeType,
+      'faces': faces,
+      'startStake': _homeEntry,
+      'rounds': rounds,
+      'turnTime': _homeTurnTime,
+      'showNamesInMatch': _showNamesInMatch,
+    };
+    final cleaned = _localNames.take(faces).toList();
+    if (cleaned.length < 2) {
+      _showToast('Add at least 2 players for Pass & Play.');
+      return;
+    }
+    final players = <Map<String, dynamic>>[];
+    for (int i = 0; i < cleaned.length; i++) {
+      final nm = cleaned[i].trim().isEmpty ? 'Player ${i + 1}' : cleaned[i].trim();
+      players.add({
+        'id': i,
+        'token': 'local_$i',
+        'realName': nm,
+        'isBot': false,
+        'bal': 0,
+        'pick': null,
+        'forfeit': false,
+        'usedPicks': <int>[],
+      });
+    }
+    _launchOfflineGame(mode: 'local', botLevel: 'smart', config: cfg, players: players);
+  }
+
+  void _resumeSavedOfflineMatch() {
+    final saved = _savedOfflineSummary;
+    if (saved == null) return;
+    final cfg = Map<String, dynamic>.from(saved['config'] as Map);
+    final players = (saved['players'] as List)
+        .map((p) => Map<String, dynamic>.from(p as Map))
+        .toList();
+    _launchOfflineGame(
+      mode: (saved['mode'] ?? 'local').toString(),
+      botLevel: (saved['botLevel'] ?? 'smart').toString(),
+      config: cfg,
+      players: players,
+      saved: saved,
+    );
+    _showToast('Resumed saved offline match!');
+  }
+
+  void _launchOfflineGame({
+    required String mode,
+    required String botLevel,
+    required Map<String, dynamic> config,
+    required List<Map<String, dynamic>> players,
+    Map<String, dynamic>? saved,
+  }) {
+    _cancelOfflineTimers();
+    _lastEndKey = null;
+    _endSheetShown = false;
+    final rand = Random.secure();
+    final pool = saved != null && saved['pool'] != null
+        ? (saved['pool'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList()
+        : _buildPool(config);
+
+    _offlineMatch = {
+      'mode': mode,
+      'botLevel': botLevel,
+      'config': config,
+      'pool': pool,
+      'players': players,
+      'bet': (saved?['bet'] as num?)?.toInt() ?? (config['startStake'] as num).toInt(),
+      'round': (saved?['round'] as num?)?.toInt() ?? 1,
+      'activeIdx': 0,
+      'queue': <int>[],
+      'picks': <String, int>{},
+      'history': saved != null && saved['history'] != null
+          ? (saved['history'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList()
+          : <Map<String, dynamic>>[],
+      'chat': [
+        {
+          'id': 'sys0',
+          'system': true,
+          'text': mode == 'bot'
+              ? 'Offline vs Computer match started!'
+              : 'Offline Same-Device Pass & Play started!',
+          'time': 'Now',
+        }
+      ],
+      'phase': 'toss',
+      'timer': (config['turnTime'] as num?)?.toInt() ?? 10,
+      'lastRoll': null,
+      'tossData': null,
+      'drawData': null,
+      'matchResult': null,
+      'matchStartedAt': null,
+      'matchDurationSec': 0,
+    };
+
+    if (saved != null) {
+      final elapsed = (saved['elapsedMs'] as num?)?.toInt() ?? 0;
+      _offlineMatch!['matchStartedAt'] = DateTime.now().millisecondsSinceEpoch - elapsed;
+      _offlineInitRound();
+      return;
+    }
+
+    final showNames = config['showNamesInMatch'] == true;
+    final wIdx = rand.nextInt(players.length);
+    if (players.length == 2) {
+      final isHeads = rand.nextBool();
+      final wName = showNames ? players[wIdx]['realName'] : 'ID #${(players[wIdx]['id'] as int) + 1}';
+      _offlineMatch!['phase'] = 'toss';
+      _offlineMatch!['tossData'] = {
+        'winnerIdx': wIdx,
+        'winnerName': wName,
+        'side': isHeads ? 'HEADS' : 'TAILS',
+        'done': false,
+      };
+      _emitOffline();
+      _offLater(() {
+        final o = _offlineMatch;
+        if (o == null) return;
+        final ps = (o['players'] as List).cast<Map<String, dynamic>>();
+        final starter = ps.removeAt(wIdx);
+        ps.insert(0, starter);
+        o['tossData'] = {...(o['tossData'] as Map<String, dynamic>), 'winnerIdx': 0, 'done': true};
+        _sfxClick();
+        _emitOffline();
+        _offLater(() {
+          if (_offlineMatch == null) return;
+          _offlineMatch!['tossData'] = null;
+          _offlineMatch!['matchStartedAt'] = DateTime.now().millisecondsSinceEpoch;
+          _offlineInitRound();
+        }, const Duration(milliseconds: 1400));
+      }, const Duration(milliseconds: 1900));
+    } else {
+      final labels = players
+          .map((p) => showNames ? p['realName'].toString() : 'ID #${(p['id'] as int) + 1}')
+          .toList();
+      _offlineMatch!['phase'] = 'draw';
+      _offlineMatch!['drawData'] = {'currentLabel': labels[0], 'done': false};
+      _emitOffline();
+      int ticks = 0;
+      _offlineDrawTimer = Timer.periodic(const Duration(milliseconds: 95), (t) {
+        final o = _offlineMatch;
+        if (o == null) {
+          t.cancel();
+          return;
+        }
+        ticks++;
+        if (ticks <= 18) {
+          o['drawData'] = {'currentLabel': labels[rand.nextInt(labels.length)], 'done': false};
+          _emitOffline();
+        } else {
+          t.cancel();
+          final ps = (o['players'] as List).cast<Map<String, dynamic>>();
+          final wName = labels[wIdx];
+          final starter = ps.removeAt(wIdx);
+          ps.insert(0, starter);
+          o['drawData'] = {'currentLabel': wName, 'done': true, 'winnerName': wName};
+          _sfxClick();
+          _emitOffline();
+          _offLater(() {
+            if (_offlineMatch == null) return;
+            _offlineMatch!['drawData'] = null;
+            _offlineMatch!['matchStartedAt'] = DateTime.now().millisecondsSinceEpoch;
+            _offlineInitRound();
+          }, const Duration(milliseconds: 1400));
+        }
+      });
+    }
+  }
+
+  List<int> _offlineAvailableValues(int pIdx) {
+    final o = _offlineMatch!;
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    final p = players[pIdx];
+    final cfg = o['config'] as Map<String, dynamic>;
+    final used = ((p['usedPicks'] as List?) ?? []).cast<int>();
+    final picks = o['picks'] as Map<String, int>;
+    final limit = max(1, players.length ~/ 2);
+    return (o['pool'] as List).map((raw) => (raw['val'] as num).toInt()).where((v) {
+      if (cfg['type'] == 'elim' && used.contains(v)) return false;
+      if ((picks['$v'] ?? 0) >= limit) return false;
+      return true;
+    }).toList();
+  }
+
+  void _offlineInitRound() {
+    final o = _offlineMatch;
+    if (o == null) return;
+    final cfg = o['config'] as Map<String, dynamic>;
+    final round = (o['round'] as num).toInt();
+    final totalRounds = (cfg['rounds'] as num).toInt();
+    if (round > totalRounds) {
+      _offlineEndGame();
+      return;
+    }
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    if (players.where((p) => p['forfeit'] != true).length <= 1) {
+      _offlineEndGame();
+      return;
+    }
+    o['phase'] = 'picking';
+    o['picks'] = <String, int>{};
+    o['lastRoll'] = null;
+    for (final p in players) {
+      p['pick'] = null;
+    }
+    _saveOfflineMatch();
+    final startIdx = (round - 1) % players.length;
+    o['queue'] = List<int>.generate(players.length, (i) => (startIdx + i) % players.length);
+    _offlineNextTurn();
+  }
+
+  void _offlineNextTurn() {
+    final o = _offlineMatch;
+    if (o == null) return;
+    _offlineTurnTimer?.cancel();
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    if (players.where((p) => p['forfeit'] != true).length <= 1) {
+      _offlineEndGame();
+      return;
+    }
+    final queue = o['queue'] as List<int>;
+    while (queue.isNotEmpty) {
+      final idx = queue.removeAt(0);
+      final cand = players[idx];
+      if (cand['forfeit'] == true) continue;
+      final avail = _offlineAvailableValues(idx);
+      if (avail.isEmpty) {
+        _showToast('${cand['realName']} has no available picks — skipped.');
+        continue;
+      }
+      o['activeIdx'] = idx;
+      o['phase'] = 'picking';
+      final cfg = o['config'] as Map<String, dynamic>;
+      _offlineStartTurnTimer((cfg['turnTime'] as num?)?.toInt() ?? 10);
+      if (cand['isBot'] == true) {
+        _offlineBotTurn(idx, avail);
+      }
+      return;
+    }
+    _offlineStartRoll();
+  }
+
+  void _offlineStartTurnTimer(int sec) {
+    _offlineTurnTimer?.cancel();
+    _offlineMatch!['timer'] = sec;
+    _emitOffline();
+    _offlineTurnTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      final o = _offlineMatch;
+      if (o == null || o['phase'] != 'picking') {
+        t.cancel();
+        return;
+      }
+      final next = ((o['timer'] as num?)?.toInt() ?? 1) - 1;
+      o['timer'] = next;
+      if (next <= 3 && next > 0) _sfxClick();
+      if (next <= 0) {
+        t.cancel();
+        final players = (o['players'] as List).cast<Map<String, dynamic>>();
+        final idx = (o['activeIdx'] as num).toInt();
+        _showToast('${players[idx]['realName']} timed out — sitting out.');
+        _offlineNextTurn();
+      } else {
+        _emitOffline();
+      }
+    });
+  }
+
+  void _offlineBotTurn(int idx, List<int> avail) {
+    final rand = Random.secure();
+    final ms = 650 + rand.nextInt(480);
+    _offLater(() {
+      final o = _offlineMatch;
+      if (o == null || o['phase'] != 'picking' || o['activeIdx'] != idx) return;
+      final picks = o['picks'] as Map<String, int>;
+      int chosen;
+      if (o['botLevel'] == 'smart') {
+        final unpicked = avail.where((v) => (picks['$v'] ?? 0) == 0).toList();
+        final pool = unpicked.isNotEmpty ? unpicked : avail;
+        chosen = pool[rand.nextInt(pool.length)];
+      } else {
+        chosen = avail[rand.nextInt(avail.length)];
+      }
+      _offlinePick(chosen, fromBot: true);
+    }, Duration(milliseconds: ms));
+  }
+
+  void _offlinePick(int val, {bool fromBot = false}) {
+    final o = _offlineMatch;
+    if (o == null || o['phase'] != 'picking') return;
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    final idx = (o['activeIdx'] as num).toInt();
+    final p = players[idx];
+    if (p['forfeit'] == true || (p['isBot'] == true && !fromBot)) return;
+    final avail = _offlineAvailableValues(idx);
+    if (!avail.contains(val)) {
+      _showToast('That option is locked or already used.');
+      return;
+    }
+    final picks = o['picks'] as Map<String, int>;
+    picks['$val'] = (picks['$val'] ?? 0) + 1;
+    p['pick'] = val;
+    final cfg = o['config'] as Map<String, dynamic>;
+    if (cfg['type'] == 'elim') {
+      final used = ((p['usedPicks'] as List?) ?? []).cast<int>();
+      if (!used.contains(val)) used.add(val);
+      p['usedPicks'] = used;
+    }
+    _offlineTurnTimer?.cancel();
+    _sfxClick();
+    _offlineNextTurn();
+  }
+
+  void _offlineStartRoll() {
+    final o = _offlineMatch;
+    if (o == null) return;
+    o['phase'] = 'rolling';
+    _startRollVisual(1400);
+    _emitOffline();
+    _offLater(() => _offlineResolve(), const Duration(milliseconds: 1450));
+  }
+
+  void _offlineResolve() {
+    final o = _offlineMatch;
+    if (o == null) return;
+    final rand = Random.secure();
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    final pool = (o['pool'] as List).cast<Map<String, dynamic>>();
+    final cfg = o['config'] as Map<String, dynamic>;
+    final faces = (cfg['faces'] as num).toInt();
+    final showNames = cfg['showNamesInMatch'] == true;
+    final activeCount = players.where((p) => p['forfeit'] != true).length;
+    final limit = calcMaxOutcomes(activeCount);
+    int outcomeCount = 1;
+    if (limit > 1 && rand.nextInt(5) < 2) outcomeCount = rand.nextInt(limit) + 1;
+    outcomeCount = min(outcomeCount, faces);
+
+    final results = <int>[];
+    while (results.length < outcomeCount) {
+      final v = rand.nextInt(faces) + 1;
+      if (!results.contains(v)) results.add(v);
+    }
+
+    String pickLabel(int val) {
+      final found = pool.where((x) => x['val'] == val).firstOrNull;
+      if (found == null) return '$val';
+      if (found['type'] == 'col') return (found['color'] as Map)['name'].toString();
+      return '${found['val']}';
+    }
+
+    final displayVals = results.map(pickLabel).join(' & ');
+    final bet = (o['bet'] as num).toInt();
+    final winners = players.where((p) => p['forfeit'] != true && p['pick'] != null && results.contains(p['pick'])).toList();
+    final losers = players.where((p) => p['forfeit'] != true && p['pick'] != null && !results.contains(p['pick'])).toList();
+
+    String wTxt = 'NO WINNER';
+    String wReal = 'NO WINNER';
+    int pot = 0;
+    int split = 0;
+    int extra = 0;
+
+    if (winners.isEmpty) {
+      _showToast('RESULT: $displayVals — POINTS RETURNED');
+    } else {
+      wTxt = winners.map((p) => showNames ? p['realName'].toString() : 'ID #${(p['id'] as int) + 1}').join(', ');
+      wReal = winners.map((p) => p['realName'].toString()).join(', ');
+      pot = losers.length * bet;
+      split = pot ~/ winners.length;
+      extra = pot - split * winners.length;
+      for (final p in losers) {
+        p['bal'] = ((p['bal'] as num).toInt()) - bet;
+      }
+      for (int i = 0; i < winners.length; i++) {
+        winners[i]['bal'] = ((winners[i]['bal'] as num).toInt()) + split + (i < extra ? 1 : 0);
+      }
+      _showToast('🎉 $wTxt WINS!');
+    }
+
+    final picksById = <String, String>{};
+    for (final p in players) {
+      final key = 'ID #${(p['id'] as int) + 1}';
+      picksById[key] = p['forfeit'] == true
+          ? '-'
+          : (p['pick'] == null ? 'none' : pickLabel((p['pick'] as num).toInt()));
+    }
+
+    final history = (o['history'] as List).cast<Map<String, dynamic>>();
+    history.add({
+      'round': o['round'],
+      'time': 'Offline',
+      'bet': bet,
+      'roll': displayVals,
+      'winner': wTxt,
+      'winnerReal': wReal,
+      'picksById': picksById,
+    });
+
+    o['lastRoll'] = {
+      'results': results,
+      'displayVals': displayVals,
+      'winners': winners.map((p) => p['id']).toList(),
+      'pot': pot,
+      'split': split,
+      'extra': extra,
+      'noWinner': winners.isEmpty,
+    };
+    o['phase'] = 'result';
+    o['round'] = ((o['round'] as num).toInt()) + 1;
+    _saveOfflineMatch();
+    _rollAnimTimer?.cancel();
+    _isRollingVisual = false;
+    _emitOffline();
+
+    _offLater(() {
+      if (_offlineMatch != null) _offlineInitRound();
+    }, const Duration(milliseconds: 2400));
+  }
+
+  void _offlineSurrender() {
+    final o = _offlineMatch;
+    if (o == null || o['phase'] != 'picking') return;
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    final idx = (o['activeIdx'] as num).toInt();
+    final p = players[idx];
+    if (p['forfeit'] == true || p['isBot'] == true) return;
+    p['forfeit'] = true;
+    p['pick'] = null;
+    _offlineTurnTimer?.cancel();
+    final alive = players.where((x) => x['forfeit'] != true).toList();
+    if (alive.length < 2) {
+      _offlineEndGame(reason: 'surrender', leftName: p['realName'].toString());
+    } else {
+      _showToast('${p['realName']} gave up!');
+      _saveOfflineMatch();
+      _offlineNextTurn();
+    }
+  }
+
+  void _offlineEndGame({String reason = 'completed', String? leftName}) {
+    _cancelOfflineTimers();
+    _clearOfflineSave();
+    final o = _offlineMatch;
+    if (o == null) return;
+    final started = o['matchStartedAt'] as int?;
+    if (started != null) {
+      o['matchDurationSec'] = max(0, (DateTime.now().millisecondsSinceEpoch - started) ~/ 1000);
+    }
+    o['phase'] = 'ended';
+    final players = (o['players'] as List).cast<Map<String, dynamic>>();
+    final live = players.where((p) => p['forfeit'] != true).toList();
+    if (live.isEmpty) {
+      o['matchResult'] = {
+        'reason': 'dismissed',
+        'winnerIds': <int>[],
+        'winnerNames': <String>[],
+        'message': 'Match dismissed — no active players remaining.',
+      };
+    } else if (live.length == 1) {
+      o['matchResult'] = {
+        'reason': reason,
+        'winnerIds': [live.first['id']],
+        'winnerNames': [live.first['realName']],
+        'offlineName': leftName,
+        'message': leftName != null
+            ? '🏆 ${live.first['realName']} WINS! $leftName surrendered.'
+            : '🏆 ${live.first['realName']} is the last one standing!',
+      };
+    } else {
+      final top = live.map((p) => (p['bal'] as num).toInt()).reduce(max);
+      final winners = live.where((p) => (p['bal'] as num).toInt() == top).toList();
+      o['matchResult'] = {
+        'reason': 'completed',
+        'winnerIds': winners.map((p) => p['id']).toList(),
+        'winnerNames': winners.map((p) => p['realName']).toList(),
+        'message': winners.length == 1
+            ? '🏆 ${winners.first['realName']} WINS (${top >= 0 ? '+' : ''}$top PTS)!'
+            : '🤝 TIE: ${winners.map((p) => p['realName']).join(', ')} (${top >= 0 ? '+' : ''}$top PTS)',
+      };
+    }
+    _sfxClick();
+    _emitOffline();
+  }
+
+  void _exitOfflineToHome() {
+    _cancelOfflineTimers();
+    _rollAnimTimer?.cancel();
+    setState(() {
+      _offlineMatch = null;
+      _gameState = null;
+      _isRollingVisual = false;
+      _lastEndKey = null;
+      _endSheetShown = false;
+    });
+  }
+
+  void _handleRematch() {
+    final o = _offlineMatch;
+    if (o != null) {
+      final ps = (o['players'] as List)
+          .cast<Map<String, dynamic>>()
+          .asMap()
+          .entries
+          .map((e) => {
+                ...e.value,
+                'id': e.key,
+                'bal': 0,
+                'pick': null,
+                'forfeit': false,
+                'usedPicks': <int>[],
+              })
+          .toList();
+      _launchOfflineGame(
+        mode: o['mode'].toString(),
+        botLevel: o['botLevel'].toString(),
+        config: Map<String, dynamic>.from(o['config'] as Map),
+        players: ps,
+      );
+      return;
+    }
+    _send({'type': 'rematch'});
+  }
+
+  List<Map<String, dynamic>> _computeSettlement(List players) {
+    final owe = players
+        .where((p) => ((p['bal'] as num?)?.toInt() ?? 0) < 0)
+        .map((p) => {'p': p, 'amt': -((p['bal'] as num).toInt())})
+        .toList();
+    final get = players
+        .where((p) => ((p['bal'] as num?)?.toInt() ?? 0) > 0)
+        .map((p) => {'p': p, 'amt': (p['bal'] as num).toInt()})
+        .toList();
+    final out = <Map<String, dynamic>>[];
+    while (owe.isNotEmpty && get.isNotEmpty) {
+      owe.sort((a, b) => (b['amt'] as int).compareTo(a['amt'] as int));
+      get.sort((a, b) => (b['amt'] as int).compareTo(a['amt'] as int));
+      final amt = min(owe[0]['amt'] as int, get[0]['amt'] as int);
+      out.add({'from': owe[0]['p'], 'to': get[0]['p'], 'amt': amt});
+      owe[0]['amt'] = (owe[0]['amt'] as int) - amt;
+      get[0]['amt'] = (get[0]['amt'] as int) - amt;
+      if (owe[0]['amt'] == 0) owe.removeAt(0);
+      if (get[0]['amt'] == 0) get.removeAt(0);
+    }
+    return out;
+  }
+
+  void _maybeShowEndSummary(Map<String, dynamic> s) {
+    if (s['phase'] != 'ended') return;
+    final key = '${s['code']}_${s['matchDurationSec']}_${(s['history'] as List?)?.length ?? 0}_${s['matchResult']?['reason'] ?? ''}';
+    if (_lastEndKey == key || _endSheetShown) return;
+    _lastEndKey = key;
+    _endSheetShown = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final res = (s['matchResult'] as Map<String, dynamic>?) ?? {};
+      final players = (s['players'] as List?) ?? [];
+      final trades = _computeSettlement(players);
+      final sorted = [...players]..sort((a, b) {
+          final fa = a['forfeit'] == true ? 1 : 0;
+          final fb = b['forfeit'] == true ? 1 : 0;
+          if (fa != fb) return fa - fb;
+          return ((b['bal'] as num?)?.toInt() ?? 0).compareTo((a['bal'] as num?)?.toInt() ?? 0);
+        });
+      final canRematch = s['isHost'] == true || s['isOffline'] == true;
+
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: _pal.surface,
+          title: Text(
+            res['reason'] == 'opponent_offline'
+                ? 'MATCH DISMISSED'
+                : 'MATCH SUMMARY',
+            style: TextStyle(color: _pal.gold, fontWeight: FontWeight.w900),
+            textAlign: TextAlign.center,
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  res['message']?.toString() ?? 'Match over!',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                ),
+                const SizedBox(height: 12),
+                ...sorted.asMap().entries.map((e) {
+                  final i = e.key;
+                  final p = e.value as Map<String, dynamic>;
+                  final bal = (p['bal'] as num?)?.toInt() ?? 0;
+                  final f = p['forfeit'] == true;
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: (i == 0 && !f && bal > 0)
+                          ? _pal.gold.withValues(alpha: 0.16)
+                          : Colors.white.withValues(alpha: 0.05),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('${i + 1}. ${p['displayName']}${f ? ' (out)' : ''}',
+                            style: TextStyle(
+                              fontWeight: i == 0 ? FontWeight.bold : FontWeight.normal,
+                              color: (i == 0 && !f && bal > 0) ? _pal.gold : Colors.white,
+                            )),
+                        Text(f ? 'OUT' : '${bal > 0 ? '+' : ''}$bal PTS',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: f ? _pal.red : (bal >= 0 ? _pal.green : _pal.red),
+                            )),
+                      ],
+                    ),
+                  );
+                }),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: _pal.accent.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: _pal.accent.withValues(alpha: 0.3)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('VIRTUAL POINTS SUMMARY (PLAY COINS)',
+                          style: TextStyle(color: _pal.gold, fontSize: 10, fontWeight: FontWeight.w900)),
+                      const SizedBox(height: 4),
+                      if (trades.isEmpty)
+                        const Text('All players are even (0 PTS net).', style: TextStyle(fontSize: 12))
+                      else
+                        ...trades.map((x) => Text(
+                              '${(x['from'] as Map)['displayName']} → ${(x['to'] as Map)['displayName']}: ${x['amt']} PTS',
+                              style: const TextStyle(fontSize: 12),
+                            )),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+            if (canRematch)
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: _pal.green, foregroundColor: Colors.black),
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _handleRematch();
+                },
+                child: const Text('🔄 Rematch'),
+              ),
+          ],
+        ),
+      ).whenComplete(() => _endSheetShown = false);
+    });
+  }
+
   Future<void> _createRoom() async {
     await _saveName();
     final name = _nameCtrl.text.trim().isEmpty ? 'Host' : _nameCtrl.text.trim();
@@ -446,6 +1364,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
         'faces': _homeFaces,
         'startStake': _homeEntry,
         'rounds': _homeRounds,
+        'turnTime': _homeTurnTime,
         'showNamesInMatch': _showNamesInMatch,
       },
     });
@@ -471,6 +1390,28 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
   }
 
   void _confirmLeaveRoom() {
+    if (_offlineMatch != null) {
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: _pal.surface,
+          title: const Text('Leave Offline Match?'),
+          content: const Text('Your progress is saved so you can resume anytime from Home.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: _pal.red, foregroundColor: Colors.white),
+              onPressed: () {
+                Navigator.pop(ctx);
+                _exitOfflineToHome();
+              },
+              child: const Text('Home'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
     showDialog<void>(
       context: context,
       builder: (ctx) {
@@ -528,9 +1469,17 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
             onPressed: () {
               final amt = int.tryParse(ctrl.text.trim()) ?? 0;
               Navigator.pop(ctx);
-              if (amt > 0) _send({'type': 'requestStake', 'amount': amt});
+              if (amt <= 0) return;
+              if (_offlineMatch != null) {
+                _offlineMatch!['bet'] = amt;
+                _saveOfflineMatch();
+                _showToast('Round entry updated to $amt PTS');
+                _emitOffline();
+              } else {
+                _send({'type': 'requestStake', 'amount': amt});
+              }
             },
-            child: const Text('Request Vote'),
+            child: Text(_offlineMatch != null ? 'Update' : 'Request Vote'),
           ),
         ],
       ),
@@ -586,26 +1535,38 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                                           borderRadius: BorderRadius.circular(10),
                                           border: Border.all(color: Colors.white12),
                                         ),
-                                        child: Row(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
                                           children: [
-                                            Text('#${h['round']}', style: const TextStyle(color: Colors.grey, fontWeight: FontWeight.bold)),
-                                            const SizedBox(width: 10),
-                                            Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                              decoration: BoxDecoration(
-                                                color: Colors.white12,
-                                                borderRadius: BorderRadius.circular(6),
-                                              ),
-                                              child: Text('${h['roll']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                                            Row(
+                                              children: [
+                                                Text('#${h['round']}', style: const TextStyle(color: Colors.grey, fontWeight: FontWeight.bold)),
+                                                const SizedBox(width: 10),
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.white12,
+                                                    borderRadius: BorderRadius.circular(6),
+                                                  ),
+                                                  child: Text('${h['roll']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                                                ),
+                                                const Spacer(),
+                                                Flexible(
+                                                  child: Text(
+                                                    '${h['winner']}',
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(color: _pal.gold, fontWeight: FontWeight.bold),
+                                                  ),
+                                                ),
+                                              ],
                                             ),
-                                            const Spacer(),
-                                            Flexible(
-                                              child: Text(
-                                                '${h['winner']}',
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(color: _pal.gold, fontWeight: FontWeight.bold),
+                                            if (h['picksSummary'] != null && h['picksSummary'].toString().isNotEmpty) ...[
+                                              const SizedBox(height: 5),
+                                              Text(
+                                                '${h['picksSummary']}',
+                                                style: const TextStyle(color: Colors.white60, fontSize: 11),
                                               ),
-                                            ),
+                                            ],
                                           ],
                                         ),
                                       );
@@ -1026,6 +1987,9 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
 
   Widget _buildHomeScreen() {
     final maxCol = _homeType == 'col' ? 12 : 20;
+    final pCount = _homeTab == 'bot'
+        ? (1 + _botCount)
+        : (_homeTab == 'local' ? _localNames.length : 2);
     return Column(
       children: [
         Padding(
@@ -1041,18 +2005,24 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                 icon: const Text('🎨'),
                 label: const Text('Shop', style: TextStyle(fontWeight: FontWeight.bold)),
               ),
+              const SizedBox(width: 6),
+              IconButton(
+                onPressed: _toggleMute,
+                icon: Text(_muted ? '🔇' : '🔊', style: const TextStyle(fontSize: 18)),
+                tooltip: 'Sound',
+              ),
               const Spacer(),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
                   color: Colors.black38,
                   borderRadius: BorderRadius.circular(99),
-                  border: Border.all(color: _wsConnected ? _pal.green : _pal.red),
+                  border: Border.all(color: _wsConnected ? _pal.green : Colors.orange),
                 ),
                 child: Text(
-                  _wsConnected ? '● ONLINE' : '● CONNECTING',
+                  _wsConnected ? '● ONLINE' : '● OFFLINE OK',
                   style: TextStyle(
-                    color: _wsConnected ? _pal.green : _pal.red,
+                    color: _wsConnected ? _pal.green : Colors.orange,
                     fontSize: 11,
                     fontWeight: FontWeight.bold,
                   ),
@@ -1063,51 +2033,98 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
         ),
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
             child: Column(
               children: [
                 Text(
                   'DICE DUEL',
                   style: TextStyle(
-                    fontSize: 38,
+                    fontSize: 36,
                     fontWeight: FontWeight.w900,
                     letterSpacing: 5,
                     color: Colors.white,
                     shadows: [Shadow(color: _pal.accent.withValues(alpha: 0.7), blurRadius: 24)],
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 3),
                 const Text(
-                  'FREE-TO-PLAY MULTIPLAYER ROOMS',
-                  style: TextStyle(color: Colors.grey, letterSpacing: 2, fontSize: 12),
+                  'ONLINE MULTIPLAYER · VS BOT · PASS & PLAY',
+                  style: TextStyle(color: Colors.grey, letterSpacing: 1.5, fontSize: 11),
                 ),
-                const SizedBox(height: 20),
-                Row(
+                const SizedBox(height: 14),
+                if (_savedOfflineSummary != null) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(
+                      color: _pal.green.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: _pal.green.withValues(alpha: 0.45)),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('Unfinished Offline Match',
+                                  style: TextStyle(color: _pal.green, fontWeight: FontWeight.bold, fontSize: 12)),
+                              Text(
+                                '${_savedOfflineSummary!['mode'] == 'bot' ? 'vs Computer' : 'Same Device'} · Round ${_savedOfflineSummary!['round']}',
+                                style: const TextStyle(color: Colors.white70, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        ),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: _pal.green,
+                            foregroundColor: Colors.black,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          onPressed: _resumeSavedOfflineMatch,
+                          child: const Text('Resume', style: TextStyle(fontWeight: FontWeight.bold)),
+                        ),
+                        IconButton(
+                          onPressed: _clearOfflineSave,
+                          icon: Icon(Icons.close, size: 18, color: _pal.red),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                GridView.count(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  crossAxisCount: 4,
+                  crossAxisSpacing: 6,
+                  mainAxisSpacing: 6,
+                  childAspectRatio: 2.1,
                   children: [
-                    Expanded(
-                      child: _tabPill('Create Room', _createTab, () => setState(() => _createTab = true)),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _tabPill('Join Room', !_createTab, () => setState(() => _createTab = false)),
-                    ),
+                    _tabPill('🌐 Create', _homeTab == 'create', () => setState(() => _homeTab = 'create')),
+                    _tabPill('🔑 Join', _homeTab == 'join', () => setState(() => _homeTab = 'join')),
+                    _tabPill('🤖 Bot', _homeTab == 'bot', () => setState(() => _homeTab = 'bot')),
+                    _tabPill('📱 Local', _homeTab == 'local', () => setState(() => _homeTab = 'local')),
                   ],
                 ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _nameCtrl,
-                  maxLength: 24,
-                  textAlign: TextAlign.center,
-                  decoration: const InputDecoration(
-                    counterText: '',
-                    labelText: 'Your Name',
-                    filled: true,
-                    fillColor: Colors.black54,
-                    border: OutlineInputBorder(),
+                const SizedBox(height: 14),
+                if (_homeTab != 'local') ...[
+                  TextField(
+                    controller: _nameCtrl,
+                    maxLength: 24,
+                    textAlign: TextAlign.center,
+                    decoration: const InputDecoration(
+                      counterText: '',
+                      labelText: 'Your Name',
+                      filled: true,
+                      fillColor: Colors.black54,
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 16),
-                if (_createTab) ...[
+                  const SizedBox(height: 12),
+                ],
+                if (_homeTab != 'join') ...[
                   Align(
                     alignment: Alignment.centerLeft,
                     child: Text('GAME TYPE', style: TextStyle(color: Colors.grey.shade400, fontSize: 11, letterSpacing: 1)),
@@ -1119,7 +2136,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                     crossAxisCount: 2,
                     mainAxisSpacing: 8,
                     crossAxisSpacing: 8,
-                    childAspectRatio: 3.1,
+                    childAspectRatio: 3.2,
                     children: [
                       _modeTile('num', '🔢 NUMBERS'),
                       _modeTile('col', '🎨 COLORS'),
@@ -1127,18 +2144,24 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                       _modeTile('elim', '🚫 ELIMINATION'),
                     ],
                   ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 12),
                   Row(
                     children: [
                       Expanded(
                         child: _stepperCard(
-                          'DICE FACES',
+                          'FACES',
                           '$_homeFaces',
-                          () => setState(() => _homeFaces = max(2, _homeFaces - 1)),
+                          () => setState(() {
+                            _homeFaces = max(2, _homeFaces - 1);
+                            _botCount = min(_botCount, max(1, _homeFaces - 1));
+                            while (_localNames.length > _homeFaces) {
+                              _localNames.removeLast();
+                            }
+                          }),
                           () => setState(() => _homeFaces = min(maxCol, _homeFaces + 1)),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       Expanded(
                         child: _stepperCard(
                           'ENTRY (PTS)',
@@ -1147,7 +2170,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                           () => setState(() => _homeEntry = min(100000, _homeEntry + 10)),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       Expanded(
                         child: _stepperCard(
                           'ROUNDS',
@@ -1158,12 +2181,32 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Text('TURN TIME:  ', style: TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.bold)),
+                      for (final sec in const [5, 10, 15, 30])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text('${sec}s', style: const TextStyle(fontSize: 11)),
+                            selected: _homeTurnTime == sec,
+                            selectedColor: _pal.accent.withValues(alpha: 0.3),
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) => setState(() => _homeTurnTime = sec),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
                   Text(
-                    'Max $_homeFaces players · Win chance ${(100 / _homeFaces).toStringAsFixed(1)}%',
+                    'Win chance: ${calcWinChance(pCount, _homeFaces)} ($pCount players)${_homeType == 'mix' ? ' · ${_homeFaces - min(kDiceColors.length, (_homeFaces - 1) ~/ 2)}N+${min(kDiceColors.length, (_homeFaces - 1) ~/ 2)}C' : ''}',
                     style: TextStyle(color: _pal.accent, fontSize: 12),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 14),
+                ],
+                if (_homeTab == 'create')
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
@@ -1173,10 +2216,10 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                         padding: const EdgeInsets.symmetric(vertical: 15),
                       ),
                       onPressed: _createRoom,
-                      child: const Text('CREATE ROOM', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, letterSpacing: 1.5)),
+                      child: const Text('CREATE ONLINE ROOM', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, letterSpacing: 1.2)),
                     ),
-                  ),
-                ] else ...[
+                  )
+                else if (_homeTab == 'join') ...[
                   TextField(
                     controller: _codeCtrl,
                     maxLength: 6,
@@ -1197,7 +2240,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                       border: OutlineInputBorder(),
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 14),
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
@@ -1207,7 +2250,127 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                         padding: const EdgeInsets.symmetric(vertical: 15),
                       ),
                       onPressed: _joinRoom,
-                      child: const Text('JOIN ROOM', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, letterSpacing: 1.5)),
+                      child: const Text('JOIN ROOM', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, letterSpacing: 1.2)),
+                    ),
+                  ),
+                ] else if (_homeTab == 'bot') ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _stepperCard(
+                          'BOT OPPONENTS',
+                          '$_botCount',
+                          () => setState(() => _botCount = max(1, _botCount - 1)),
+                          () => setState(() => _botCount = min(min(5, _homeFaces - 1), _botCount + 1)),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: Colors.black45,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Column(
+                            children: [
+                              const Text('BOT STYLE', style: TextStyle(color: Colors.grey, fontSize: 10, fontWeight: FontWeight.bold)),
+                              const SizedBox(height: 4),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  ChoiceChip(
+                                    label: const Text('Normal', style: TextStyle(fontSize: 11)),
+                                    selected: _botLevel == 'normal',
+                                    visualDensity: VisualDensity.compact,
+                                    onSelected: (_) => setState(() => _botLevel = 'normal'),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  ChoiceChip(
+                                    label: const Text('Smart', style: TextStyle(fontSize: 11)),
+                                    selected: _botLevel == 'smart',
+                                    visualDensity: VisualDensity.compact,
+                                    onSelected: (_) => setState(() => _botLevel = 'smart'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _pal.accent,
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(vertical: 15),
+                      ),
+                      onPressed: _startBotMatch,
+                      child: const Text('🤖 PLAY VS COMPUTER (OFFLINE)', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, letterSpacing: 1)),
+                    ),
+                  ),
+                ] else ...[
+                  ..._localNames.asMap().entries.map((entry) {
+                    final idx = entry.key;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          _miniChip('P${idx + 1}', _pal.accent),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: TextFormField(
+                              key: ValueKey('local_p_${idx}_${_localNames.length}'),
+                              initialValue: _localNames[idx],
+                              maxLength: 20,
+                              decoration: const InputDecoration(
+                                counterText: '',
+                                isDense: true,
+                                filled: true,
+                                fillColor: Colors.black54,
+                                border: OutlineInputBorder(),
+                              ),
+                              onChanged: (v) => _localNames[idx] = v,
+                            ),
+                          ),
+                          if (_localNames.length > 2)
+                            IconButton(
+                              onPressed: () => setState(() => _localNames.removeAt(idx)),
+                              icon: Icon(Icons.close, color: _pal.red, size: 18),
+                            ),
+                        ],
+                      ),
+                    );
+                  }),
+                  OutlinedButton.icon(
+                    onPressed: _localNames.length < _homeFaces
+                        ? () => setState(() => _localNames.add('Player ${_localNames.length + 1}'))
+                        : null,
+                    icon: const Icon(Icons.person_add, size: 16),
+                    label: const Text('Add Local Player'),
+                  ),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: _showNamesInMatch,
+                    onChanged: (v) => setState(() => _showNamesInMatch = v ?? true),
+                    title: const Text('Show player names during match', style: TextStyle(fontSize: 12)),
+                  ),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _pal.green,
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(vertical: 15),
+                      ),
+                      onPressed: _startLocalMatch,
+                      child: const Text('📱 START PASS & PLAY (OFFLINE)', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, letterSpacing: 1)),
                     ),
                   ),
                 ],
@@ -1215,9 +2378,9 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                   const SizedBox(height: 12),
                   Text(_homeError!, style: TextStyle(color: _pal.red, fontWeight: FontWeight.bold)),
                 ],
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 const Text(
-                  'Play Coins only (no real-money wagering). If an online player goes offline during a match, the game is dismissed and the remaining player wins.',
+                  'Play Coins only (no real-money wagering). Offline modes work with no internet. In online matches, if a player goes offline the match is dismissed and the remaining player wins.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Colors.grey, fontSize: 11),
                 ),
@@ -1233,18 +2396,23 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 12),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
         decoration: BoxDecoration(
           color: active ? _pal.accent.withValues(alpha: 0.14) : Colors.black38,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(color: active ? _pal.accent : Colors.white24),
         ),
-        child: Text(
-          label,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            color: active ? _pal.accent : Colors.grey,
-            fontWeight: FontWeight.w800,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: active ? _pal.accent : Colors.grey,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
           ),
         ),
       ),
@@ -1432,9 +2600,31 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'MATCH RULES · ${cfg['type'].toString().toUpperCase()} · $faces Faces · $entry PTS · $rounds Rounds',
+                  'MATCH RULES · ${cfg['type'].toString().toUpperCase()} · $faces Faces · $entry PTS · $rounds Rounds · ${cfg['turnTime'] ?? 10}s Turn',
                   style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold),
                 ),
+                const SizedBox(height: 6),
+                Text(
+                  'Win chance per pick: ${calcWinChance(players.length, faces)} (${players.length} players)',
+                  style: TextStyle(color: _pal.accent, fontSize: 11),
+                ),
+                if (isHost) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text('Turn:', style: TextStyle(color: Colors.grey, fontSize: 11)),
+                      for (final sec in const [5, 10, 15, 30])
+                        ChoiceChip(
+                          label: Text('${sec}s', style: const TextStyle(fontSize: 11)),
+                          selected: ((cfg['turnTime'] as num?)?.toInt() ?? 10) == sec,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: (_) => _send({'type': 'updateConfig', 'config': {'turnTime': sec}}),
+                        ),
+                    ],
+                  ),
+                ],
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   value: cfg['showNamesInMatch'] == true,
@@ -1495,17 +2685,32 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     final matchResult = s['matchResult'] as Map<String, dynamic>?;
     final lastRoll = s['lastRoll'] as Map<String, dynamic>?;
 
+    final isOffline = s['isOffline'] == true;
+    final offlineMode = s['offlineMode']?.toString();
     final activePlayer = (activeIdx >= 0 && activeIdx < players.length)
         ? players[activeIdx] as Map<String, dynamic>
         : null;
     final you = players.cast<Map<String, dynamic>>().where((p) => p['isYou'] == true).firstOrNull;
-    final canAct = phase == 'picking' && you != null && you['forfeit'] != true;
+    final canAct = phase == 'picking' &&
+        you != null &&
+        you['forfeit'] != true &&
+        (!isOffline || activePlayer?['isBot'] != true);
+    final liveCount = players.where((p) => p['forfeit'] != true).length;
+    final faces = (cfg['faces'] as num?)?.toInt() ?? 6;
 
     String statusTxt;
     if (phase == 'picking' && activePlayer != null) {
-      statusTxt = activePlayer['isYou'] == true
-          ? '🟢 YOUR TURN — PICK!'
-          : "${activePlayer['displayName']}'s TURN";
+      if (isOffline && offlineMode == 'bot') {
+        statusTxt = activePlayer['isBot'] == true
+            ? '🤖 ${activePlayer['displayName']} thinking...'
+            : '🟢 YOUR TURN — PICK!';
+      } else if (isOffline) {
+        statusTxt = '📱 ${activePlayer['displayName']}\'s TURN';
+      } else {
+        statusTxt = activePlayer['isYou'] == true
+            ? '🟢 YOUR TURN — PICK!'
+            : "${activePlayer['displayName']}'s TURN";
+      }
     } else if (phase == 'rolling') {
       statusTxt = 'ROLLING...';
     } else if (phase == 'result') {
@@ -1543,7 +2748,13 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                   Text('R${min(round, totalRounds)}/$totalRounds', style: TextStyle(color: _pal.gold, fontWeight: FontWeight.w900, fontSize: 16)),
                   const SizedBox(width: 8),
                   InkWell(
-                    onTap: () => _copyText('$kBaseHttpUrl/?room=$code', 'Invite link copied!'),
+                    onTap: () {
+                      if (isOffline) {
+                        _showToast(offlineMode == 'bot' ? 'Offline vs Computer match' : 'Offline Pass & Play match');
+                      } else {
+                        _copyText('$kBaseHttpUrl/?room=$code', 'Invite link copied!');
+                      }
+                    },
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                       decoration: BoxDecoration(
@@ -1551,11 +2762,19 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                         borderRadius: BorderRadius.circular(99),
                         border: Border.all(color: Colors.white24),
                       ),
-                      child: Text(code, style: TextStyle(color: _pal.green, fontWeight: FontWeight.bold, fontSize: 11, letterSpacing: 1.5)),
+                      child: Text(
+                        isOffline ? (offlineMode == 'bot' ? '🤖 VS BOT' : '📱 LOCAL') : code,
+                        style: TextStyle(color: _pal.green, fontWeight: FontWeight.bold, fontSize: 11, letterSpacing: 1.2),
+                      ),
                     ),
                   ),
                   const Spacer(),
                   Text(_matchDurationText, style: TextStyle(color: _pal.gold, fontSize: 12, fontFamily: 'monospace')),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _toggleMute,
+                    icon: Text(_muted ? '🔇' : '🔊', style: const TextStyle(fontSize: 15)),
+                  ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     onPressed: _openShopSheet,
@@ -1588,7 +2807,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
 
         // Single-row HUD Strip
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -1635,6 +2854,13 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                 ),
               ),
             ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Text(
+            'Win chance per pick: ${calcWinChance(liveCount, faces)}',
+            style: TextStyle(color: _pal.accent.withValues(alpha: 0.9), fontSize: 11),
           ),
         ),
 
@@ -1719,8 +2945,11 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                               spacing: 4,
                               alignment: WrapAlignment.center,
                               children: [
-                                if (p['isYou'] == true) _miniChip('YOU', _pal.green),
-                                if (p['isHost'] == true) _miniChip('HOST', _pal.gold),
+                                if (p['isBot'] == true) _miniChip('BOT', Colors.purpleAccent),
+                                if (p['isYou'] == true && p['isBot'] != true && !isOffline) _miniChip('YOU', _pal.green),
+                                if (p['isYou'] == true && isOffline && offlineMode == 'bot') _miniChip('YOU', _pal.green),
+                                if (p['isYou'] == true && isOffline && offlineMode == 'local') _miniChip('PICK', _pal.green),
+                                if (p['isHost'] == true && !isOffline) _miniChip('HOST', _pal.gold),
                                 if (p['isVip'] == true) _miniChip('VIP', _pal.gold),
                                 if (!online) _miniChip('OFFLINE', _pal.red),
                               ],
@@ -1750,10 +2979,24 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                                 final isSelected = p['pick'] == val;
                                 final count = (picksMap['$val'] as num?)?.toInt() ?? 0;
                                 final isLocked = isTurn && !isElim && !isSelected && count >= pickLimit;
-                                final canTap = isTurn && p['isYou'] == true && !isElim && !isLocked && !forfeit;
+                                final canTap = isTurn &&
+                                    p['isYou'] == true &&
+                                    p['isBot'] != true &&
+                                    !isElim &&
+                                    !isLocked &&
+                                    !forfeit;
+                                final colName = (item['color'] as Map?)?['name']?.toString();
 
                                 return InkWell(
-                                  onTap: canTap ? () => _send({'type': 'pick', 'val': val}) : null,
+                                  onTap: canTap
+                                      ? () {
+                                          if (isOffline) {
+                                            _offlinePick(val);
+                                          } else {
+                                            _send({'type': 'pick', 'val': val});
+                                          }
+                                        }
+                                      : null,
                                   child: Opacity(
                                     opacity: isElim ? 0.18 : (isLocked ? 0.3 : 1),
                                     child: Container(
@@ -1766,7 +3009,9 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                                             : (isSelected ? _pal.accent : Colors.black54),
                                         borderRadius: BorderRadius.circular(6),
                                         border: Border.all(
-                                          color: isSelected ? Colors.white : Colors.white30,
+                                          color: isSelected
+                                              ? Colors.white
+                                              : (colName == 'White' ? Colors.grey : Colors.white30),
                                           width: isSelected ? 2.5 : 1,
                                         ),
                                       ),
@@ -1798,10 +3043,68 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                   Text(
                     lastRoll['noWinner'] == true
                         ? 'Rolled ${lastRoll['displayVals']} — Points returned'
-                        : 'Rolled ${lastRoll['displayVals']} — +${lastRoll['split']} PTS each!',
+                        : 'Rolled ${lastRoll['displayVals']} — +${lastRoll['split']} PTS${((lastRoll['extra'] as num?)?.toInt() ?? 0) > 0 ? ' (+${lastRoll['extra']} rem)' : ''}',
                     style: TextStyle(color: _pal.gold, fontWeight: FontWeight.bold),
                     textAlign: TextAlign.center,
                   ),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  constraints: const BoxConstraints(maxWidth: 320),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.black45,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.white12),
+                  ),
+                  child: Column(
+                    children: [
+                      const Text('LIVE STANDINGS',
+                          style: TextStyle(color: Colors.grey, fontSize: 10, fontWeight: FontWeight.w900, letterSpacing: 1.2)),
+                      const SizedBox(height: 6),
+                      ...([...players]..sort((a, b) {
+                        final fa = a['forfeit'] == true ? 1 : 0;
+                        final fb = b['forfeit'] == true ? 1 : 0;
+                        if (fa != fb) return fa - fb;
+                        return ((b['bal'] as num?)?.toInt() ?? 0).compareTo((a['bal'] as num?)?.toInt() ?? 0);
+                      }))
+                          .asMap()
+                          .entries
+                          .map((entry) {
+                        final i = entry.key;
+                        final p = entry.value as Map<String, dynamic>;
+                        final bal = (p['bal'] as num?)?.toInt() ?? 0;
+                        final f = p['forfeit'] == true;
+                        final isTop = i == 0 && !f && bal > 0;
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 3),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: isTop ? _pal.gold.withValues(alpha: 0.14) : Colors.white.withValues(alpha: 0.03),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text('${i + 1}. ${p['displayName']}${f ? ' (out)' : (p['isBot'] == true ? ' 🤖' : '')}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: isTop ? _pal.gold : (f ? _pal.red : Colors.white),
+                                    fontWeight: isTop ? FontWeight.bold : FontWeight.normal,
+                                  )),
+                              Text(f ? 'OUT' : '${bal > 0 ? '+' : ''}$bal PTS',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: isTop ? _pal.gold : (f ? _pal.red : (bal >= 0 ? _pal.green : _pal.red)),
+                                  )),
+                            ],
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
                 const SizedBox(height: 14),
               ],
             ),
@@ -1817,23 +3120,34 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
                 Expanded(
                   child: FilledButton(
                     style: FilledButton.styleFrom(backgroundColor: _pal.green, foregroundColor: Colors.black),
-                    onPressed: isHost ? () => _send({'type': 'rematch'}) : null,
-                    child: Text(isHost ? '🔄 REMATCH' : 'WAIT HOST', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    onPressed: (isHost || isOffline) ? _handleRematch : null,
+                    child: Text((isHost || isOffline) ? '🔄 REMATCH' : 'WAIT HOST',
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
                   ),
                 )
               else
                 Expanded(
                   child: OutlinedButton(
                     style: OutlinedButton.styleFrom(foregroundColor: _pal.red, side: BorderSide(color: _pal.red)),
-                    onPressed: canAct ? () => _send({'type': 'requestSurrender'}) : null,
+                    onPressed: canAct
+                        ? () {
+                            if (isOffline) {
+                              _offlineSurrender();
+                            } else {
+                              _send({'type': 'requestSurrender'});
+                            }
+                          }
+                        : null,
                     child: const Text('🏳️ SURRENDER'),
                   ),
                 ),
               const SizedBox(width: 8),
               Expanded(
                 child: OutlinedButton(
-                  onPressed: (isHost || phase == 'ended') ? () => _send({'type': 'returnToLobby'}) : null,
-                  child: const Text('⬅ LOBBY'),
+                  onPressed: isOffline
+                      ? _confirmLeaveRoom
+                      : ((isHost || phase == 'ended') ? () => _send({'type': 'returnToLobby'}) : null),
+                  child: Text(isOffline ? '🏠 HOME' : '⬅ LOBBY'),
                 ),
               ),
             ],
