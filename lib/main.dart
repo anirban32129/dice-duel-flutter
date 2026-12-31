@@ -203,6 +203,32 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
   int _toastSeq = 0;
   String? _bannerToast;
 
+  // 3-Section Hub (0 = Dice Duel, 1 = Live Cricket, 2 = Cricket Arena)
+  int _hubIndex = 0;
+  Timer? _cricketPollTimer;
+  String _cricketFilter = 'live';
+  List<dynamic> _cricketMatches = [];
+  Map<String, dynamic> _cricketStatus = {};
+  Map<String, dynamic>? _arenaState;
+  String? _selectedArenaMatchId;
+  int _arenaSubtab = 0; // 0 = Ball, 1 = Winner, 2 = 2P Duel
+  int _arenaBallStake = 50;
+  int _arenaWinStake = 100;
+  bool _loadingCricket = false;
+
+  // Special-rules 0–6 Cricket Duel state (vs Bot / Same Device)
+  String _cricDuelMode = 'bot'; // bot | local
+  int _duelInning = 1;
+  String _duelRole = 'bat'; // bat | bowl
+  int _duelRuns = 0;
+  int _duelWickets = 0;
+  int _duelBalls = 0;
+  int? _duelTarget;
+  int? _duelPendingBat;
+  bool _duelOver = false;
+  bool _duelPredictSix = false;
+  String _duelBanner = 'Pick 0–6! Exact match with Bowler = OUT. Predict & hit 6 = Instant Win!';
+
   ThemePalette get _pal => ThemePalette.fromKey(_equippedTheme);
 
   @override
@@ -223,6 +249,10 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
         if (mounted) setState(() => _matchDurationText = _formatDur(dur));
       }
     });
+    _cricketPollTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_hubIndex == 1) _fetchCricketMatches();
+      if (_hubIndex == 2 || _hubIndex == 0) _fetchArenaState();
+    });
   }
 
   @override
@@ -232,6 +262,7 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     _reconnectTimer?.cancel();
     _rollAnimTimer?.cancel();
     _durationTimer?.cancel();
+    _cricketPollTimer?.cancel();
     _cancelOfflineTimers();
     _wsSub?.cancel();
     _channel?.sink.close();
@@ -285,6 +316,8 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     });
 
     await _loadShopCatalog();
+    _fetchArenaState();
+    _fetchCricketMatches();
     _connectWs();
   }
 
@@ -1928,12 +1961,745 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
     );
   }
 
+  // --- CRICPULSE LIVE CRICKET & ARENA ---
+  Future<void> _fetchCricketMatches({bool force = false}) async {
+    if (_loadingCricket) return;
+    _loadingCricket = true;
+    try {
+      final uri = Uri.parse('$kBaseHttpUrl/api/cricket/matches${force ? '?force=1' : ''}');
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        if (!mounted) return;
+        setState(() {
+          _cricketStatus = data;
+          _cricketMatches = (data['matches'] as List?) ?? [];
+        });
+      }
+    } catch (_) {} finally {
+      _loadingCricket = false;
+    }
+  }
+
+  Future<void> _fetchArenaState({bool forceRefresh = false}) async {
+    try {
+      if (forceRefresh) {
+        await http.get(Uri.parse('$kBaseHttpUrl/api/cricket/matches?force=1')).timeout(const Duration(seconds: 8));
+      }
+      final name = _nameCtrl.text.trim().isEmpty ? 'Player' : _nameCtrl.text.trim();
+      final uri = Uri.parse(
+        '$kBaseHttpUrl/api/cricket-arena/state?playerId=${Uri.encodeComponent(_buyerId)}&name=${Uri.encodeComponent(name)}',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        if (!mounted) return;
+        setState(() {
+          _arenaState = data;
+          final live = (data['liveMatches'] as List?) ?? [];
+          if (live.isNotEmpty &&
+              (_selectedArenaMatchId == null || !live.any((m) => m['id'] == _selectedArenaMatchId))) {
+            _selectedArenaMatchId = live.first['id'].toString();
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _submitBallPick(String pick) async {
+    if (_selectedArenaMatchId == null) return _showToast('No live match right now.');
+    final name = _nameCtrl.text.trim().isEmpty ? 'Player' : _nameCtrl.text.trim();
+    try {
+      final res = await http.post(
+        Uri.parse('$kBaseHttpUrl/api/cricket-arena/predict-ball'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'playerId': _buyerId,
+          'name': name,
+          'matchId': _selectedArenaMatchId,
+          'pick': pick,
+          'stake': _arenaBallStake,
+        }),
+      );
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 200) {
+        _sfxClick();
+        _showToast('Locked next ball: $pick ($_arenaBallStake PTS)!');
+        _fetchArenaState();
+      } else {
+        _showToast(data['error']?.toString() ?? 'Could not place pick.');
+      }
+    } catch (_) {
+      _showToast('Network error placing pick.');
+    }
+  }
+
+  Future<void> _submitWinnerPick(String teamCode) async {
+    if (_selectedArenaMatchId == null) return _showToast('No live match right now.');
+    final name = _nameCtrl.text.trim().isEmpty ? 'Player' : _nameCtrl.text.trim();
+    try {
+      final res = await http.post(
+        Uri.parse('$kBaseHttpUrl/api/cricket-arena/predict-winner'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'playerId': _buyerId,
+          'name': name,
+          'matchId': _selectedArenaMatchId,
+          'teamCode': teamCode,
+          'stake': _arenaWinStake,
+        }),
+      );
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 200) {
+        _sfxClick();
+        _showToast('Picked $teamCode to win ($_arenaWinStake PTS)!');
+        _fetchArenaState();
+      } else {
+        _showToast(data['error']?.toString() ?? 'Could not lock winner pick.');
+      }
+    } catch (_) {
+      _showToast('Network error placing pick.');
+    }
+  }
+
+  Future<void> _reportDuelResult(bool won, {int bonusPts = 60}) async {
+    try {
+      final name = _nameCtrl.text.trim().isEmpty ? 'Player' : _nameCtrl.text.trim();
+      await http.post(
+        Uri.parse('$kBaseHttpUrl/api/cricket-arena/duel-result'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'playerId': _buyerId, 'name': name, 'won': won, 'bonusPts': bonusPts}),
+      );
+      _fetchArenaState();
+    } catch (_) {}
+  }
+
+  void _resetCricketDuel() {
+    setState(() {
+      _duelInning = 1;
+      _duelRole = 'bat';
+      _duelRuns = 0;
+      _duelWickets = 0;
+      _duelBalls = 0;
+      _duelTarget = null;
+      _duelPendingBat = null;
+      _duelOver = false;
+      _duelPredictSix = false;
+      _duelBanner = 'Pick 0–6! Exact match with Bowler = OUT. Predict & hit 6 = Instant Win!';
+    });
+  }
+
+  void _playCricketDuelBall(int num) {
+    if (_duelOver) return;
+    _sfxClick();
+    int batPick;
+    int bowlPick;
+    if (_cricDuelMode == 'local') {
+      if (_duelPendingBat == null) {
+        setState(() {
+          _duelPendingBat = num;
+          _duelBanner = 'Batter locked secretly! Pass device to Bowler and pick 0–6.';
+        });
+        return;
+      }
+      batPick = _duelPendingBat!;
+      bowlPick = num;
+      _duelPendingBat = null;
+    } else {
+      final botNum = Random.secure().nextInt(7);
+      if (_duelRole == 'bat') {
+        batPick = num;
+        bowlPick = botNum;
+      } else {
+        batPick = botNum;
+        bowlPick = num;
+      }
+    }
+
+    final predSix = _duelPredictSix;
+    _duelPredictSix = false;
+
+    setState(() {
+      if (batPick == bowlPick) {
+        _duelWickets += 1;
+        _duelBalls += 1;
+        _duelBanner = 'OUT! Both picked $batPick — Bowled!';
+      } else {
+        int runsAdd = batPick;
+        bool countBall = true;
+        if (batPick == 0) {
+          _duelBanner = 'DOT BALL (Bat 0 vs Bowl $bowlPick)';
+        } else if (batPick == 1) {
+          _duelBanner = '1 RUN / WIDE (Bat 1 vs Bowl $bowlPick)';
+        } else if (batPick == 2) {
+          _duelBanner = 'DOUBLE! +2 runs';
+        } else if (batPick == 3) {
+          _duelBanner = 'TRIPLE! +3 runs';
+        } else if (batPick == 4) {
+          _duelBanner = 'FOUR! Boundary +4 runs';
+        } else if (batPick == 5) {
+          runsAdd = 5;
+          countBall = false;
+          _duelBanner = '4 + NO BALL! +5 runs (extra ball!)';
+        } else {
+          _duelBanner = 'SIX!! Huge hit +6 runs!';
+        }
+        _duelRuns += runsAdd;
+        if (countBall) _duelBalls += 1;
+
+        if (batPick == 6 && predSix && (_cricDuelMode == 'local' || _duelRole == 'bat')) {
+          _duelOver = true;
+          _duelBanner = '🎉 PREDICTED SIX HIT! INSTANT WIN (+100 PTS)!';
+          _reportDuelResult(true, bonusPts: 100);
+          return;
+        }
+      }
+
+      if (_duelInning == 2 && _duelTarget != null && _duelRuns >= _duelTarget!) {
+        _duelOver = true;
+        final p1Won = _duelRole == 'bat';
+        _duelBanner = _cricDuelMode == 'local'
+            ? '🏆 ${p1Won ? 'Player 1' : 'Player 2'} chased $_duelTarget and WON!'
+            : (p1Won ? '🏆 YOU chased $_duelTarget and WON (+60 PTS)!' : 'Computer chased $_duelTarget and won.');
+        if (_cricDuelMode == 'bot') _reportDuelResult(p1Won, bonusPts: 60);
+        return;
+      }
+
+      if (_duelWickets >= 2 || _duelBalls >= 12) {
+        if (_duelInning == 1) {
+          _duelTarget = _duelRuns + 1;
+          _duelInning = 2;
+          _duelRole = _duelRole == 'bat' ? 'bowl' : 'bat';
+          _duelRuns = 0;
+          _duelWickets = 0;
+          _duelBalls = 0;
+          _duelBanner = 'Innings break! Target: $_duelTarget. Roles swapped!';
+        } else {
+          _duelOver = true;
+          final target = _duelTarget ?? 1;
+          if (_duelRuns == target - 1) {
+            _duelBanner = '🤝 MATCH TIED at $_duelRuns!';
+          } else {
+            final defended = _duelRuns < target - 1;
+            final p1Won = defended ? (_duelRole == 'bowl') : false;
+            _duelBanner = _cricDuelMode == 'local'
+                ? '🏆 ${defended ? (_duelRole == 'bowl' ? 'Player 1' : 'Player 2') : 'Chasing team'} WON!'
+                : (p1Won ? '🏆 YOU defended & WON (+60 PTS)!' : 'Computer won the match!');
+            if (_cricDuelMode == 'bot') _reportDuelResult(p1Won, bonusPts: 60);
+          }
+        }
+      }
+    });
+  }
+
+  Widget _buildCricketScreen() {
+    final status = _cricketStatus;
+    final liveCount = (status['liveMatchCount'] as num?)?.toInt() ?? 0;
+    final modeLabel = status['mode'] == 'demo' ? 'Demo Live' : (status['provider']?.toString() ?? 'Live');
+    final filtered = _cricketMatches.where((raw) {
+      final m = raw as Map<String, dynamic>;
+      if (_cricketFilter == 'all') return true;
+      return m['status'] == _cricketFilter;
+    }).toList();
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('🏏 LIVE CRICKET', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, letterSpacing: 1)),
+                    Text('CricPulse · 5-min smart cache', style: TextStyle(color: Colors.grey, fontSize: 11)),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: (liveCount > 0 ? _pal.green : Colors.grey).withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(99),
+                  border: Border.all(color: liveCount > 0 ? _pal.green : Colors.grey),
+                ),
+                child: Text('$modeLabel ($liveCount)', style: TextStyle(color: liveCount > 0 ? _pal.green : Colors.grey, fontSize: 11, fontWeight: FontWeight.bold)),
+              ),
+              IconButton(
+                onPressed: () => _fetchCricketMatches(force: true),
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+          child: Row(
+            children: [
+              for (final f in const ['live', 'completed', 'upcoming', 'all'])
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(f == 'completed' ? 'Results' : '${f[0].toUpperCase()}${f.substring(1)}'),
+                    selected: _cricketFilter == f,
+                    onSelected: (_) => setState(() => _cricketFilter = f),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: filtered.isEmpty
+              ? Center(
+                  child: Text(
+                    _cricketMatches.isEmpty ? 'Loading matches...' : 'No $_cricketFilter matches right now.',
+                    style: const TextStyle(color: Colors.grey),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(12),
+                  itemCount: filtered.length,
+                  itemBuilder: (_, i) {
+                    final m = filtered[i] as Map<String, dynamic>;
+                    final innings = (m['innings'] as List?) ?? [];
+                    final balls = (m['recentBalls'] as List?) ?? [];
+                    final priority = m['priority'] as Map<String, dynamic>?;
+                    final isLive = m['status'] == 'live';
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: isLive ? _pal.green.withValues(alpha: 0.6) : Colors.white12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text('${m['series']}', style: const TextStyle(color: Colors.grey, fontSize: 11), overflow: TextOverflow.ellipsis),
+                              ),
+                              if (priority?['label'] != null)
+                                _miniChip('${priority!['label']}', _pal.gold),
+                              const SizedBox(width: 6),
+                              _miniChip(m['status'].toString().toUpperCase(), isLive ? _pal.green : Colors.grey),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          if (innings.isEmpty)
+                            Text(
+                              '${((m['teams'] as List?)?.map((t) => (t as Map)['code']).join(' vs ')) ?? 'Match'}',
+                              style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16),
+                            )
+                          else
+                            ...innings.map((raw) {
+                              final inn = raw as Map<String, dynamic>;
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 2),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text('${inn['teamCode']}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+                                    Text(
+                                      '${inn['runs']}/${inn['wickets']} (${inn['overs']} ov)',
+                                      style: TextStyle(color: _pal.green, fontWeight: FontWeight.w900, fontSize: 16),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }),
+                          const SizedBox(height: 4),
+                          Text('${m['statusText'] ?? ''}', style: TextStyle(color: _pal.gold, fontSize: 12, fontWeight: FontWeight.bold)),
+                          if (balls.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 4,
+                              children: balls.reversed.take(6).toList().reversed.map((b) {
+                                final s = b.toString().toUpperCase();
+                                final col = s == '6'
+                                    ? Colors.purpleAccent
+                                    : s == '4'
+                                        ? Colors.blueAccent
+                                        : s == 'W'
+                                            ? _pal.red
+                                            : Colors.white54;
+                                return _miniChip(s, col);
+                              }).toList(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildArenaScreen() {
+    final s = _arenaState;
+    final isOnline = s?['isOnline'] == true;
+    final profile = s?['profile'] as Map<String, dynamic>?;
+    final pts = (profile?['pts'] as num?)?.toInt() ?? 500;
+    final liveMatches = (s?['liveMatches'] as List?) ?? [];
+    final match = liveMatches.cast<Map<String, dynamic>>().where((m) => m['id'] == _selectedArenaMatchId).firstOrNull ??
+        (liveMatches.isNotEmpty ? liveMatches.first as Map<String, dynamic> : null);
+    final leaderboard = (s?['leaderboard'] as List?) ?? [];
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.black54,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: isOnline ? _pal.green : Colors.grey),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('⚡ CRICKET ARENA', style: TextStyle(color: _pal.gold, fontWeight: FontWeight.w900, fontSize: 17)),
+                      Text(
+                        isOnline ? '${liveMatches.length} live match(es) · Play Coins only' : 'Offline until next live match',
+                        style: const TextStyle(color: Colors.grey, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
+                _miniChip(isOnline ? '● ONLINE' : '● OFFLINE', isOnline ? _pal.green : Colors.grey),
+                const SizedBox(width: 6),
+                _miniChip('🪙 $pts', _pal.gold),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _fetchArenaState(forceRefresh: true),
+                  icon: const Icon(Icons.refresh, size: 19),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (!isOnline || match == null) ...[
+            Container(
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                color: Colors.black45,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.white24),
+              ),
+              child: Column(
+                children: [
+                  const Text('⏸', style: TextStyle(fontSize: 36)),
+                  const SizedBox(height: 8),
+                  const Text('Cricket Arena Is Offline', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'This section automatically turns ONLINE when a cricket match is live.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton(
+                    onPressed: () => setState(() => _hubIndex = 0),
+                    child: const Text('🎲 Play Dice Duel'),
+                  ),
+                ],
+              ),
+            ),
+          ] else ...[
+            // Live match selector
+            DropdownButtonFormField<String>(
+              initialValue: match['id'].toString(),
+              dropdownColor: _pal.surface,
+              decoration: const InputDecoration(
+                labelText: 'Live Match',
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+              items: liveMatches.map((raw) {
+                final m = raw as Map<String, dynamic>;
+                final teams = (m['teams'] as List?) ?? [];
+                final label = teams.map((t) => (t as Map)['code']).join(' vs ');
+                return DropdownMenuItem<String>(value: m['id'].toString(), child: Text('$label (${m['format']})'));
+              }).toList(),
+              onChanged: (v) => setState(() => _selectedArenaMatchId = v),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('${match['series']}', style: const TextStyle(color: Colors.grey, fontSize: 11)),
+                  const SizedBox(height: 4),
+                  Text('${match['statusText'] ?? ''}', style: TextStyle(color: _pal.gold, fontWeight: FontWeight.bold, fontSize: 13)),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(child: _tabPill('🎯 Ball', _arenaSubtab == 0, () => setState(() => _arenaSubtab = 0))),
+                const SizedBox(width: 6),
+                Expanded(child: _tabPill('🏆 Winner', _arenaSubtab == 1, () => setState(() => _arenaSubtab = 1))),
+                const SizedBox(width: 6),
+                Expanded(child: _tabPill('🏏 2P Duel', _arenaSubtab == 2, () => setState(() => _arenaSubtab = 2))),
+              ],
+            ),
+            const SizedBox(height: 10),
+            if (_arenaSubtab == 0) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final st in const [25, 50, 100])
+                    ChoiceChip(
+                      label: Text('$st PTS'),
+                      selected: _arenaBallStake == st,
+                      onSelected: (_) => setState(() => _arenaBallStake = st),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              GridView.count(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                crossAxisCount: 4,
+                crossAxisSpacing: 6,
+                mainAxisSpacing: 6,
+                childAspectRatio: 1.4,
+                children: [
+                  for (final opt in const [
+                    ('0', 'Dot ×2'),
+                    ('1', '1/Wd ×2'),
+                    ('2', '2 ×3'),
+                    ('3', '3 ×5'),
+                    ('4', '4 ×4'),
+                    ('5', '4+NB ×6'),
+                    ('6', 'Six ×5'),
+                    ('W', 'Out ×5'),
+                  ])
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(padding: const EdgeInsets.all(2)),
+                      onPressed: () => _submitBallPick(opt.$1),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(opt.$1, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15)),
+                          Text(opt.$2, style: TextStyle(color: _pal.gold, fontSize: 9)),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              ...(((s?['myBallPicks'] as List?) ?? []).take(5)).map((raw) {
+                final p = raw as Map<String, dynamic>;
+                final status = p['status'].toString();
+                final col = status == 'won' ? _pal.green : (status == 'lost' ? _pal.red : _pal.gold);
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('${p['matchLabel']} · Pick ${p['pick']} (${p['stake']} PTS)', style: const TextStyle(fontSize: 12)),
+                      Text(
+                        status == 'open' ? '⏳ Live' : (status == 'won' ? '✅ +${p['payout']}' : '❌ ${p['outcome']}'),
+                        style: TextStyle(color: col, fontWeight: FontWeight.bold, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ] else if (_arenaSubtab == 1) ...[
+              Wrap(
+                spacing: 6,
+                children: [
+                  for (final st in const [50, 100, 200])
+                    ChoiceChip(
+                      label: Text('$st PTS'),
+                      selected: _arenaWinStake == st,
+                      onSelected: (_) => setState(() => _arenaWinStake = st),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: ((match['teams'] as List?) ?? []).map((raw) {
+                  final t = raw as Map<String, dynamic>;
+                  return Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: parseHexColor(t['color']?.toString(), fallback: _pal.accent),
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                        onPressed: () => _submitWinnerPick(t['code'].toString()),
+                        child: Text('${t['code']}\n(×2 PTS)', textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w900)),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ] else ...[
+              Row(
+                children: [
+                  ChoiceChip(
+                    label: const Text('vs Bot'),
+                    selected: _cricDuelMode == 'bot',
+                    onSelected: (_) {
+                      _cricDuelMode = 'bot';
+                      _resetCricketDuel();
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    label: const Text('2P Same Device'),
+                    selected: _cricDuelMode == 'local',
+                    onSelected: (_) {
+                      _cricDuelMode = 'local';
+                      _resetCricketDuel();
+                    },
+                  ),
+                  const Spacer(),
+                  IconButton(onPressed: _resetCricketDuel, icon: const Icon(Icons.refresh)),
+                ],
+              ),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF14532D),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.4)),
+                ),
+                child: Column(
+                  children: [
+                    Text(
+                      'Score: $_duelRuns/$_duelWickets (${_duelBalls ~/ 6}.${_duelBalls % 6}/2.0 ov)  ${_duelTarget != null ? '· Target $_duelTarget' : ''}',
+                      style: const TextStyle(fontWeight: FontWeight.w900, color: Colors.white),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _cricDuelMode == 'local'
+                          ? (_duelPendingBat == null
+                              ? (_duelRole == 'bat' ? 'P1 Batting' : 'P2 Batting')
+                              : 'Pass to Bowler!')
+                          : (_duelRole == 'bat' ? 'You are Batting!' : 'You are Bowling!'),
+                      style: TextStyle(color: _pal.gold, fontWeight: FontWeight.bold, fontSize: 12),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(_duelBanner, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, color: Colors.white)),
+                  ],
+                ),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: _duelPredictSix,
+                onChanged: (v) => setState(() => _duelPredictSix = v ?? false),
+                title: const Text('Call "PREDICT 6" (hit 6 = instant win +100 PTS!)', style: TextStyle(fontSize: 12)),
+              ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                alignment: WrapAlignment.center,
+                children: [
+                  for (int n = 0; n <= 6; n++)
+                    SizedBox(
+                      width: 44,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 10)),
+                        onPressed: _duelOver ? null : () => _playCricketDuelBall(n),
+                        child: Text('$n', style: const TextStyle(fontWeight: FontWeight.w900)),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.black45,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('🏅 ARENA LEADERBOARD', style: TextStyle(color: _pal.gold, fontSize: 11, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 4),
+                  if (leaderboard.isEmpty)
+                    const Text('No entries yet — make a pick or win a duel!', style: TextStyle(color: Colors.grey, fontSize: 12))
+                  else
+                    ...leaderboard.asMap().entries.map((e) {
+                      final i = e.key;
+                      final r = e.value as Map<String, dynamic>;
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('${i + 1}. ${r['name']} (${r['wins']}W/${r['losses']}L)', style: const TextStyle(fontSize: 12)),
+                          Text('${r['pts']} PTS', style: TextStyle(color: i == 0 ? _pal.gold : _pal.green, fontWeight: FontWeight.bold, fontSize: 12)),
+                        ],
+                      );
+                    }),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = _gameState;
     final phase = s?['phase']?.toString();
+    final arenaOnline = _arenaState?['isOnline'] == true;
+    final inDiceMatch = s != null && phase != 'lobby';
 
     return Scaffold(
+      bottomNavigationBar: inDiceMatch
+          ? null
+          : NavigationBar(
+              backgroundColor: _pal.surface,
+              indicatorColor: _pal.accent.withValues(alpha: 0.2),
+              selectedIndex: _hubIndex,
+              onDestinationSelected: (idx) {
+                setState(() => _hubIndex = idx);
+                if (idx == 1) _fetchCricketMatches();
+                if (idx == 2) _fetchArenaState();
+              },
+              destinations: [
+                const NavigationDestination(icon: Text('🎲', style: TextStyle(fontSize: 19)), label: 'Dice Duel'),
+                const NavigationDestination(icon: Text('🏏', style: TextStyle(fontSize: 19)), label: 'Live Cricket'),
+                NavigationDestination(
+                  icon: Badge(
+                    backgroundColor: arenaOnline ? _pal.green : Colors.grey,
+                    smallSize: 8,
+                    child: const Text('⚡', style: TextStyle(fontSize: 19)),
+                  ),
+                  label: 'Arena',
+                ),
+              ],
+            ),
       body: Container(
         width: double.infinity,
         height: double.infinity,
@@ -1947,7 +2713,11 @@ class _DiceDuelHomeState extends State<DiceDuelHome> with WidgetsBindingObserver
         child: SafeArea(
           child: Stack(
             children: [
-              if (s == null)
+              if (_hubIndex == 1 && !inDiceMatch)
+                _buildCricketScreen()
+              else if (_hubIndex == 2 && !inDiceMatch)
+                _buildArenaScreen()
+              else if (s == null)
                 _buildHomeScreen()
               else if (phase == 'lobby')
                 _buildLobbyScreen(s)
